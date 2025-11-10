@@ -1,0 +1,182 @@
+import asyncio
+import random
+import os
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+
+# 🔑 Replace with your bot token
+TOKEN = "8442037923:AAERpItL0RS-yg5BZFlzqPUOkEDVh-jNj24"
+
+# Replace with your Telegram user ID (get from @userinfobot)
+ADMIN_USER_ID = 1602198875
+
+# Initialize variables
+group_chat_id = -1001823169797
+queued_messages = []
+
+# Default time range in minutes
+min_delay = 1
+max_delay = 20
+
+
+# ---------------- COMMANDS ---------------- #
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global group_chat_id
+    chat = update.effective_chat
+
+    if chat.type in ["group", "supergroup"]:
+        group_chat_id = chat.id
+        await update.message.reply_text("✅ Sender Bot activated in this group!")
+        asyncio.create_task(send_loop(context))
+    else:
+        await update.message.reply_text("❌ Please add this bot to a group and send /start there.")
+
+
+async def set_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global min_delay, max_delay
+    user = update.effective_user
+
+    if user.id != ADMIN_USER_ID:
+        return await update.message.reply_text("❌ You are not allowed to change settings.")
+
+    try:
+        min_d = int(context.args[0])
+        max_d = int(context.args[1])
+
+        if min_d < 1 or max_d <= min_d:
+            raise ValueError
+
+        min_delay, max_delay = min_d, max_d
+        await update.message.reply_text(f"✅ Time interval updated: {min_delay}–{max_delay} minutes.")
+    except (IndexError, ValueError):
+        await update.message.reply_text("⚠️ Usage: /settime <min> <max>\nExample: /settime 10 20")
+
+
+async def list_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if user.id != ADMIN_USER_ID:
+        return await update.message.reply_text("❌ You are not allowed to use this command.")
+
+    if not queued_messages:
+        return await update.message.reply_text("📭 The message queue is empty.")
+
+    msg_list = ""
+    for i, msg in enumerate(queued_messages):
+        preview = (msg["content"][:40] + "...") if msg["content"] else "[No text]"
+        msg_type = "📸 Photo" if msg["type"] == "photo" else "🎬 Video" if msg["type"] == "video" else "💬 Text"
+        msg_list += f"{i+1}. {msg_type} — {preview}\n"
+
+    await update.message.reply_text(f"📜 *Queued Messages:*\n\n{msg_list}", parse_mode="Markdown")
+
+
+async def delete_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if user.id != ADMIN_USER_ID:
+        return await update.message.reply_text("❌ You are not allowed to delete messages.")
+
+    try:
+        index = int(context.args[0]) - 1
+        if index < 0 or index >= len(queued_messages):
+            raise IndexError
+
+        queued_messages.pop(index)
+        await update.message.reply_text(f"✅ Deleted message #{index+1}")
+    except (IndexError, ValueError):
+        await update.message.reply_text("⚠️ Usage: /delete <index>\nUse /list to view message numbers.")
+
+
+# ---------------- MESSAGE HANDLER ---------------- #
+
+async def receive_admin_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+
+    # Only admin can add messages
+    if user.id != ADMIN_USER_ID:
+        return await update.message.reply_text("❌ You are not allowed to send messages.")
+
+    if group_chat_id is None:
+        return await update.message.reply_text("❌ Please send /start in the group first.")
+
+    msg_id = len(queued_messages) + 1
+    caption = update.message.caption or ""
+
+    # Handle text (direct or forwarded)
+    if update.message.text:
+        queued_messages.append({"id": msg_id, "type": "text", "content": update.message.text})
+
+    # Handle photo (forwarded or direct)
+    elif update.message.photo:
+        file_id = update.message.photo[-1].file_id
+        queued_messages.append({"id": msg_id, "type": "photo", "file_id": file_id, "content": caption})
+
+    # Handle video (forwarded or direct)
+    elif update.message.video:
+        file_id = update.message.video.file_id
+        queued_messages.append({"id": msg_id, "type": "video", "file_id": file_id, "content": caption})
+
+    else:
+        return await update.message.reply_text("⚠️ Only text, photos, and videos are supported.")
+
+    await update.message.reply_text(f"✅ Added message #{msg_id} to the queue!")
+
+
+# ---------------- SENDING LOOP ---------------- #
+
+async def send_loop(context):
+    global queued_messages
+    sent_messages = set()
+
+    while True:
+        if not queued_messages:
+            await asyncio.sleep(10)
+            continue
+
+        unsent = [m for m in queued_messages if str(m["id"]) not in sent_messages]
+        if not unsent:
+            sent_messages.clear()
+            unsent = queued_messages.copy()
+
+        message = random.choice(unsent)
+        sent_messages.add(str(message["id"]))
+
+        try:
+            if message["type"] == "text":
+                await context.bot.send_message(chat_id=group_chat_id, text=message["content"])
+
+            elif message["type"] == "photo":
+                await context.bot.send_photo(chat_id=group_chat_id, photo=message["file_id"], caption=message["content"])
+
+            elif message["type"] == "video":
+                await context.bot.send_video(chat_id=group_chat_id, video=message["file_id"], caption=message["content"])
+
+            print(f"✅ Sent message #{message['id']} | {message['content'][:30]}...")
+
+        except Exception as e:
+            print(f"❌ Failed to send message #{message['id']}: {e}")
+
+        delay = random.randint(min_delay * 60, max_delay * 60)
+        print(f"⏳ Waiting {delay // 60} minutes before next message...")
+        await asyncio.sleep(delay)
+
+
+# ---------------- MAIN ---------------- #
+
+def main():
+    app = Application.builder().token(TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("settime", set_time))
+    app.add_handler(CommandHandler("list", list_messages))
+    app.add_handler(CommandHandler("delete", delete_message))
+
+    # Handle text + photo + video (including forwarded)
+    media_filter = (filters.TEXT | filters.PHOTO | filters.VIDEO) & (~filters.COMMAND)
+    app.add_handler(MessageHandler(media_filter, receive_admin_message))
+
+    print("🤖 Sender Bot running (text + photo + video + forward support)...")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
